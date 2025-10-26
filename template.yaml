@@ -1,0 +1,459 @@
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${AWS::StackName}-bucket-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: alias/aws/s3
+      PublicAccessBlockConfiguration:
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+  BucketBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Id: RequireEncryptionInTransit
+        Version: '2012-10-17'
+        Statement:
+          - Principal: '*'
+            Action: '*'
+            Effect: Deny
+            Resource:
+              - !GetAtt Bucket.Arn
+              - !Sub ${Bucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+  StateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Definition:
+        StartAt: HeadObject
+        States:
+          HeadObject:
+            Type: Task
+            Parameters:
+              Bucket.$: $.detail.bucket.name
+              Key.$: $.detail.object.key
+            Resource: arn:aws:states:::aws-sdk:s3:headObject
+            Next: GetSession
+            ResultPath: $.Metadata.Metadata
+          GetSession:
+            Type: Task
+            Resource: arn:aws:states:::dynamodb:getItem
+            Parameters:
+              TableName: ${SESSION_TABLE_NAME}
+              Key:
+                id:
+                  S.$: $.Metadata.Metadata.Metadata.session_id
+            Next: TranscribeWithOpenAI
+            ResultPath: $.session
+          TranscribeWithOpenAI:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              Payload:
+                bucket.$: $.detail.bucket.name
+                key.$: $.detail.object.key
+                topic.$: $.session.Item.topic.S
+                author.$: $.session.Item.author.S
+              FunctionName: ${LambdaFunction1}
+            ResultPath: $.transcription
+            Next: CreateSummary
+          CreateSummary:
+            Type: Task
+            Resource: arn:aws:states:::bedrock:invokeModel
+            Parameters:
+              ModelId: eu.amazon.nova-pro-v1:0
+              Body:
+                messages:
+                  - role: user
+                    content:
+                      - text.$: 'States.Format(''Please summarize the following transcript: {} for topic
+                          {} by author {}'', $.transcription.Payload.transcript,
+                          $.Metadata.Metadata.Metadata.topic,
+                          $.Metadata.Metadata.Metadata.author)'
+            ResultPath: $.summaryResponse
+            Next: SaveSummaryToDynamoDB
+          SaveSummaryToDynamoDB:
+            Type: Task
+            Resource: arn:aws:states:::dynamodb:putItem
+            Parameters:
+              TableName: ${SUMMARIES_TABLE_NAME}
+              Item:
+                id:
+                  S.$: States.UUID()
+                session_id:
+                  S.$: $.Metadata.Metadata.Metadata.session_id
+                timestamp:
+                  S.$: $$.State.EnteredTime
+                summary:
+                  S.$: $.summaryResponse.Body.output.message.content[0].text
+            Next: CheckRollingSummaryExists
+            ResultPath: $.saveSummary
+          CheckRollingSummaryExists:
+            Type: Choice
+            Choices:
+              - Variable: $.session.Item.rolling_summary
+                IsPresent: true
+                Next: UpdateRollingSummary
+            Default: UpdateSessionWithInitialRollingSummary
+          UpdateSessionWithInitialRollingSummary:
+            Type: Task
+            Resource: arn:aws:states:::dynamodb:updateItem
+            Parameters:
+              TableName: ${SESSION_TABLE_NAME}
+              Key:
+                id:
+                  S.$: $.Metadata.Metadata.Metadata.session_id
+              UpdateExpression: SET rolling_summary = :rollingSummary
+              ExpressionAttributeValues:
+                ':rollingSummary':
+                  S.$: $.summaryResponse.Body.output.message.content[0].text
+            End: true
+          UpdateRollingSummary:
+            Type: Task
+            Resource: arn:aws:states:::bedrock:invokeModel
+            Parameters:
+              ModelId: eu.amazon.nova-pro-v1:0
+              Body:
+                messages:
+                  - role: user
+                    content:
+                      - text.$: |-
+                          States.Format('Create a rolling summary of transcript. Transcript:
+
+                           {}
+
+                           Rolling Summary: {}
+
+                          ', $.transcription.Payload.transcript, $.session.Item.rolling_summary.S)
+            ResultPath: $.rollingSummaryResponse
+            Next: UpdateSessionWithRollingSummary
+          UpdateSessionWithRollingSummary:
+            Type: Task
+            Resource: arn:aws:states:::dynamodb:updateItem
+            Parameters:
+              TableName: ${SESSION_TABLE_NAME}
+              Key:
+                id:
+                  S.$: $.Metadata.Metadata.Metadata.session_id
+              UpdateExpression: SET rolling_summary = :rollingSummary
+              ExpressionAttributeValues:
+                ':rollingSummary':
+                  S.$: $.rollingSummaryResponse.Body.output.message.content[0].text
+            End: true
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+      Policies:
+        - AWSXrayWriteOnlyAccess
+        - Statement:
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: '*'
+        - LambdaInvokePolicy:
+            FunctionName: !Ref TranscribeWithOpenAI
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Session
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Summaries
+        - S3CrudPolicy:
+            BucketName: !Ref Bucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: '*'
+      Tracing:
+        Enabled: true
+      Type: STANDARD
+      DefinitionSubstitutions:
+        LambdaFunction1: !GetAtt TranscribeWithOpenAI.Arn
+        SESSION_TABLE_NAME: !Ref Session
+        TRANSCRIPTS_TABLE_NAME: !Ref AWS::NoValue
+        SUMMARIES_TABLE_NAME: !Ref Summaries
+        BEDROCK_MODEL_ID: anthropic.claude-3-5-sonnet-20241022-v2:0
+        TRANSCRIPTS_BUCKET: !Ref Bucket
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub
+        - /aws/vendedlogs/states/${AWS::StackName}-${ResourceId}-Logs
+        - ResourceId: StateMachine
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub
+        - ${ResourceName} From Stack ${AWS::StackName}
+        - ResourceName: Api
+      StageName: Prod
+      DefinitionBody:
+        openapi: '3.0'
+        info: {}
+        paths:
+          /{id}:
+            get:
+              x-amazon-apigateway-integration:
+                httpMethod: POST
+                type: aws_proxy
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetSession.Arn}/invocations
+              responses: {}
+          /summaries/{id}:
+            get:
+              x-amazon-apigateway-integration:
+                httpMethod: POST
+                type: aws_proxy
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetSummaries.Arn}/invocations
+              responses: {}
+      EndpointConfiguration: REGIONAL
+      TracingEnabled: true
+      Cors:
+        MaxAge: 5
+  Frontend:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${AWS::StackName}-frontend-${AWS::AccountId}
+      WebsiteConfiguration:
+        IndexDocument: index.html
+  Session:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+  Summaries:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+  EventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref Bucket
+      Targets:
+        - Id: !GetAtt StateMachine.Name
+          Arn: !Ref StateMachine
+          RoleArn: !GetAtt EventRuleToStateMachineRole.Arn
+  EventRuleToStateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          Effect: Allow
+          Principal:
+            Service: !Sub events.${AWS::URLSuffix}
+          Action: sts:AssumeRole
+          Condition:
+            ArnLike:
+              aws:SourceArn: !Sub
+                - arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-${ResourceId}-*
+                - ResourceId: EventRule
+  EventRuleToStateMachineConnector:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Action:
+              - states:StartExecution
+            Resource:
+              - !Ref StateMachine
+        Version: '2012-10-17'
+      Roles:
+        - !Ref EventRuleToStateMachineRole
+  TranscribeWithOpenAI:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: !Sub
+        - Stack ${AWS::StackName} Function ${ResourceName}
+        - ResourceName: TranscribeWithOpenAI
+      CodeUri: src/transcribe
+      Handler: handler.handler
+      Runtime: python3.12
+      MemorySize: 3008
+      Timeout: 30
+      Tracing: Active
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource:
+                - '*'
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:GetObjectAcl
+                - s3:GetObjectLegalHold
+                - s3:GetObjectRetention
+                - s3:GetObjectTorrent
+                - s3:GetObjectVersion
+                - s3:GetObjectVersionAcl
+                - s3:GetObjectVersionForReplication
+                - s3:GetObjectVersionTorrent
+                - s3:ListBucket
+                - s3:ListBucketMultipartUploads
+                - s3:ListBucketVersions
+                - s3:ListMultipartUploadParts
+                - s3:AbortMultipartUpload
+                - s3:DeleteObject
+                - s3:DeleteObjectVersion
+                - s3:PutObject
+                - s3:PutObjectLegalHold
+                - s3:PutObjectRetention
+                - s3:RestoreObject
+              Resource:
+                - !Sub arn:${AWS::Partition}:s3:::${Bucket}
+                - !Sub arn:${AWS::Partition}:s3:::${Bucket}/*
+      Environment:
+        Variables:
+          BUCKET_BUCKET_NAME: !Ref Bucket
+          BUCKET_BUCKET_ARN: !GetAtt Bucket.Arn
+  TranscribeWithOpenAILogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${TranscribeWithOpenAI}
+  GetSession:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: !Sub
+        - Stack ${AWS::StackName} Function ${ResourceName}
+        - ResourceName: GetSession
+      CodeUri: src/GetItem
+      Handler: app.handler
+      Runtime: python3.13
+      MemorySize: 3008
+      Timeout: 30
+      Tracing: Active
+      Environment:
+        Variables:
+          SESSION_TABLE_NAME: !Ref Session
+          SESSION_TABLE_ARN: !GetAtt Session.Arn
+          KEY_NAME: id
+          TABLE_NAME: !Ref Session
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Session
+      Events:
+        ApiGETid:
+          Type: Api
+          Properties:
+            Path: /{id}
+            Method: GET
+            RestApiId: !Ref Api
+  GetSessionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${GetSession}
+  GetSummaries:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: !Sub
+        - Stack ${AWS::StackName} Function ${ResourceName}
+        - ResourceName: GetSummaries
+      CodeUri: src/QueryItems
+      Handler: app.handler
+      Runtime: python3.13
+      MemorySize: 3008
+      Timeout: 30
+      Tracing: Active
+      Events:
+        ApiGETsummariessessionid:
+          Type: Api
+          Properties:
+            Path: /summaries/{session_id}
+            Method: GET
+            RestApiId: !Ref Api
+        ApiGETsummariesid:
+          Type: Api
+          Properties:
+            Path: /summaries/{id}
+            Method: GET
+            RestApiId: !Ref Api
+      Environment:
+        Variables:
+          SUMMARIES_TABLE_NAME: !Ref Summaries
+          SUMMARIES_TABLE_ARN: !GetAtt Summaries.Arn
+          KEY_NAME: id
+          TABLE_NAME: !Ref Summaries
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Summaries
+  GetSummariesLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${GetSummaries}
+Metadata:
+  AWS::Composer::Groups:
+    Group:
+      Label: Ingestion Layer
+      Members:
+        - Bucket
+        - EventRule
+    Group2:
+      Label: Consumption Interface
+      Members:
+        - Frontend
+        - GetSummaries
+        - GetSession
+        - Api
+    Group3:
+      Label: Data
+      Members:
+        - Summaries
+        - Session
+    Group4:
+      Label: Business Logic
+      Members:
+        - StateMachine
+        - TranscribeWithOpenAI
+Transform: AWS::Serverless-2016-10-31
